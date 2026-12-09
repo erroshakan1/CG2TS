@@ -72,10 +72,20 @@ Polarity class and radius are decided separately: the class says whether a bead
 covers the surface, the radius says how much area it covers. A junction bead is
 therefore polar, like an interface bead, but keeps the small PBD radius.
 
-**Parallel execution.** Frames are distributed over worker processes
-(`--workers`), with a configurable number of threads per worker for the leaflet
-and region analysis (`--leaflet-threads`). Visualization is disabled
-automatically in parallel mode.
+**Parallel execution, and tolerance of frames that crash.** Frames are
+processed in batches over worker processes (`--workers`), with a configurable
+number of threads per worker for the leaflet and region analysis
+(`--leaflet-threads`). Visualization is disabled automatically in parallel mode.
+
+Open3D's Poisson surface reconstruction crashes natively on occasional frames,
+which kills the worker process. Python cannot catch that from inside the
+worker, so the process pool is declared broken; with a single pool for the
+whole trajectory, one such frame ended the run and every remaining frame was
+lost. Processing in batches limits the loss to one batch, and the unfinished
+frames of that batch are then retried one at a time on a pool of one. That
+identifies the offending frame exactly: a frame that breaks a single-worker
+pool is recorded in `bad_frames.txt` and skipped, while the other frames of the
+same batch are still processed.
 
 **Leaflet assignment by head→tail direction.** `--leaflet-method z` assigns each
 molecule to a leaflet from the sign of its own head-to-tail vector instead of

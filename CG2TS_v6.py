@@ -880,38 +880,80 @@ def main(args):
     n_workers = max(1, args.workers)
     total_start = time.time()
 
-    # Use ProcessPoolExecutor; each process is independent (no shared state).
-    # We submit all frames and collect results in order to write sequentially.
+    # Frames are processed in batches of n_workers, each batch on its own pool.
+    #
+    # Why batches and not one pool for everything: Open3D's Poisson surface
+    # reconstruction crashes natively on some frames, taking the worker process
+    # down with it.  Python cannot catch that from inside the worker, so the
+    # pool is declared broken and, with a single pool, the whole run ends and
+    # every remaining frame is lost.  One bad frame in a five-hundred-frame
+    # trajectory used to cost the entire run.
+    #
+    # With batches, a crash costs at most one batch.  The unfinished frames of
+    # that batch are then retried one at a time on a pool of one, which says
+    # exactly which frame is at fault: a frame that breaks a single-worker pool
+    # is bad and is recorded and skipped, while the innocent frames of the same
+    # batch still get processed.
     results_by_frame = {}
+    bad_frames = []
+    n_done = 0
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as executor:
-        future_to_frame = {
-            executor.submit(_process_single_frame,
-                            fi, args.tpr, args.xtc, args, args.leaflet_threads): fi
-            for fi in frame_list
-        }
+    def _write(data):
+        for key, areas in data.items():
+            fname = key_to_file.get(key)
+            if fname and len(areas) > 0:
+                write_file(areas, args.savedir + fname, replacement_line)
 
-        n_done = 0
-        for future in concurrent.futures.as_completed(future_to_frame):
-            frame_idx, data, err = future.result()
-            n_done += 1
-            if err:
-                print(f"  [WARN] Frame {frame_idx} failed:\n{err}")
-                continue
+    def _submit(frames, workers):
+        """Run these frames; return the frames that produced no result."""
+        nonlocal n_done
+        unfinished = set(frames)
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+                fut = {ex.submit(_process_single_frame, fi, args.tpr, args.xtc,
+                                 args, args.leaflet_threads): fi
+                       for fi in frames}
+                for future in concurrent.futures.as_completed(fut):
+                    frame_idx, data, err = future.result()
+                    unfinished.discard(frame_idx)
+                    n_done += 1
+                    if err:
+                        print(f"  [WARN] Frame {frame_idx} failed:\n{err}")
+                        continue
+                    _write(data)
+                    elapsed = time.time() - total_start
+                    remaining = elapsed / max(n_done, 1) * (len(frame_list) - n_done)
+                    print(f"  Frame {frame_idx} done  [{n_done}/{len(frame_list)}]  "
+                          f"ETA: {remaining:.0f}s", flush=True)
+        except concurrent.futures.process.BrokenProcessPool:
+            print(f"  [WARN] a worker died; {len(unfinished)} frame(s) of this "
+                  f"batch were not finished", flush=True)
+        return sorted(unfinished)
 
-            # Write results for this frame immediately (sequential writes to shared files)
-            for key, areas in data.items():
-                fname = key_to_file.get(key)
-                if fname and len(areas) > 0:
-                    write_file(areas, args.savedir + fname, replacement_line)
+    for start in range(0, len(frame_list), n_workers):
+        batch = frame_list[start:start + n_workers]
+        leftover = _submit(batch, n_workers)
+        if not leftover:
+            continue
+        print(f"  [INFO] isolating {len(leftover)} frame(s): {leftover}", flush=True)
+        for fi in leftover:
+            if _submit([fi], 1):
+                # it broke a pool of one, so this frame is the bad one
+                bad_frames.append(fi)
+                print(f"  [SKIP] frame {fi} crashes the analysis and is skipped",
+                      flush=True)
 
-            elapsed = time.time() - total_start
-            rate = elapsed / n_done
-            remaining = rate * (len(frame_list) - n_done)
-            print(f"  Frame {frame_idx} done  [{n_done}/{len(frame_list)}]  "
-                  f"ETA: {remaining:.0f}s")
-
+    if bad_frames:
+        print(f"\n[WARN] {len(bad_frames)} frame(s) skipped after crashing: "
+              f"{bad_frames}")
+        with open(args.savedir + 'bad_frames.txt', 'w') as fh:
+            fh.write('# frames skipped because the analysis crashed on them\n')
+            for fi in bad_frames:
+                fh.write('%d\n' % fi)
     print(f"\nAll frames complete. Total time: {time.time()-total_start:.1f}s")
+    # n_done counts the futures that returned, so a crashed frame is already
+    # absent from it and must not be subtracted again.
+    print(f"  processed {n_done} of {len(frame_list)} frames")
 
 
 # ============================================================================
