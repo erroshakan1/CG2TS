@@ -677,7 +677,7 @@ def _process_leaflet(gro, leaflet_ag, is_upper, vertices, triangles,
     This function is called inside a thread (one per leaflet).
     """
     seltail = {'DPPC': 'name C4*', 'DPPG': 'name C4*', 'CHOL': 'name C*',
-               'DTAP2': 'name C4*'}
+               'DTAP2': 'name C4*', 'DTAP': 'name C4*'}
     if POL_TAIL_SEL:
         seltail[POL_RESNAME] = POL_TAIL_SEL
     side = 'up' if is_upper else 'lo'
@@ -761,7 +761,7 @@ def _process_single_frame(frame_idx, tpr, xtc, args, leaflet_threads):
         print(f"\nProcessing frame {frame_idx}...")
 
         _seltail = {'DPPC': 'name C4*', 'DPPG': 'name C4*', 'CHOL': 'name C*',
-                    'DTAP2': 'name C4*'}
+                    'DTAP2': 'name C4*', 'DTAP': 'name C4*'}
         if POL_TAIL_SEL:
             _seltail[POL_RESNAME] = POL_TAIL_SEL
         upper, lower = get_selection_phaseseparated(gro, args.leaflet_cutoff, 12,

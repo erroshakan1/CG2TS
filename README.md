@@ -91,10 +91,10 @@ bins, ordinary least squares of ln(pmf) on area over a chosen window, and
 ## Versions in this repository
 
 `CG2TS_v6.py` is the current version and the one this README describes.
-`CG2TS_v5_polymer.py` and `CG2TS_v4.py` are kept for reproducing earlier
-results; v5 contains the first copolymer bead lists, which were never reached
-because the copolymer did not enter the leaflet selection, and it uses the
-head-group radius for PEO.
+`CG2TS_v5_polymer.py` is kept for reproducing earlier results; it contains the
+first copolymer bead lists, which were never reached because the copolymer did
+not enter the leaflet selection, and it uses the head-group radius for PEO.
+Earlier files have been removed; their history remains in the git log.
 
 ## Install
 
@@ -148,7 +148,7 @@ python fit_defects.py ./results --fit-min 20 --fit-max 90
   `--leaflet-method graph`. If the leaflets appear merged, reduce it
   (`--leaflet-cutoff 12`).
 - Tail beads are looked up by residue name, from a table covering `DPPC`,
-  `DPPG`, `CHOL` and `DTAP2`. Another lipid needs an entry added to the
+  `DPPG`, `CHOL`, `DTAP2` and `DTAP`. Another lipid needs an entry added to the
   `seltail` dictionaries; without one the run stops with a `KeyError`.
 - π depends on the fit window. Report the window alongside the value, and use
   the same one when comparing systems.
