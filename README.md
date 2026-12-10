@@ -72,27 +72,31 @@ Polarity class and radius are decided separately: the class says whether a bead
 covers the surface, the radius says how much area it covers. A junction bead is
 therefore polar, like an interface bead, but keeps the small PBD radius.
 
-**Parallel execution, and tolerance of frames that crash.** Frames are
-processed in batches over worker processes (`--workers`), with a configurable
-number of threads per worker for the leaflet and region analysis
-(`--leaflet-threads`). Visualization is disabled automatically in parallel mode.
+**Parallel execution.** Frames are distributed over worker processes
+(`--workers`), with a configurable number of threads per worker for the leaflet
+and region analysis (`--leaflet-threads`). Visualization is disabled
+automatically in parallel mode.
 
-Open3D's Poisson surface reconstruction crashes natively on occasional frames,
-which kills the worker process. Python cannot catch that from inside the
-worker, so the process pool is declared broken; with a single pool for the
-whole trajectory, one such frame ended the run and every remaining frame was
-lost. Processing in batches limits the loss to one batch, and the unfinished
-frames of that batch are then retried one at a time on a pool of one. That
-identifies the offending frame exactly: a frame that breaks a single-worker
-pool is recorded in `bad_frames.txt` and skipped, while the other frames of the
-same batch are still processed.
+**Leaflet assignment by head→tail direction.** Each molecule is assigned to a
+leaflet from the sign of its own head-to-tail vector against a reference
+direction, instead of from a neighbour graph. `--leaflet-method z` takes +z as
+the reference and is exact for a flat patch; `--leaflet-method radial` takes
+the outward radial direction from the centroid of the anchor set and is exact
+for a closed vesicle. Both are cutoff-free, assign every anchor, and give a
+leaflet population that is stable from frame to frame.
 
-**Leaflet assignment by head→tail direction.** `--leaflet-method z` assigns each
-molecule to a leaflet from the sign of its own head-to-tail vector instead of
-using a neighbour graph. For a flat bilayer this is exact and reproduces the
-expected leaflet populations in every frame, where `LeafletFinder` can merge
-the leaflets or split one of them. `--leaflet-method graph` keeps the original
-behaviour and remains the choice for strongly curved systems.
+`--leaflet-method graph` keeps the original `LeafletFinder` behaviour, but it
+is not a safe default. On seven DOTAP / PBD–PEO vesicles of ~2000 lipids,
+measured over 30 sampled frames each, a cutoff of 10 Å separated the two
+leaflets in 37–90 % of frames depending on the system; in the remaining frames
+it returned all ~4080 GL1/GL2 anchors as a single group and a two-atom
+remainder as the other leaflet. A cutoff of 12 Å merged the leaflets in nearly
+every frame and 8 Å broke each leaflet into hundreds of fragments, so no
+cutoff worked. A degenerate leaflet of that kind either crashes the Poisson
+reconstruction or, when it survives, yields a surface cut through the whole
+membrane and defect areas that are too large. The code now raises an ordinary
+exception when a leaflet holds fewer than 100 anchors, so such a frame is
+reported and skipped rather than taking the worker down.
 
 **`fit_defects.py`** fits π from the exported area lists: a histogram in 1 Å²
 bins, ordinary least squares of ln(pmf) on area over a chosen window, and
@@ -101,10 +105,10 @@ bins, ordinary least squares of ln(pmf) on area over a chosen window, and
 ## Versions in this repository
 
 `CG2TS_v6.py` is the current version and the one this README describes.
-`CG2TS_v5_polymer.py` is kept for reproducing earlier results; it contains the
-first copolymer bead lists, which were never reached because the copolymer did
-not enter the leaflet selection, and it uses the head-group radius for PEO.
-Earlier files have been removed; their history remains in the git log.
+`CG2TS_v5_polymer.py` and `CG2TS_v4.py` are kept for reproducing earlier
+results; v5 contains the first copolymer bead lists, which were never reached
+because the copolymer did not enter the leaflet selection, and it uses the
+head-group radius for PEO.
 
 ## Install
 
@@ -154,11 +158,12 @@ python fit_defects.py ./results --fit-min 20 --fit-max 90
 
 - `--pol-tail-sel` must select **exactly two** beads per chain; they define the
   chain's hydrophobic direction.
-- The default leaflet separation cutoff is 15.0 Å and applies to
-  `--leaflet-method graph`. If the leaflets appear merged, reduce it
-  (`--leaflet-cutoff 12`).
+- `--leaflet-cutoff` applies only to `--leaflet-method graph`; its default is
+  15.0 Å. Check the reported leaflet populations before trusting a graph run:
+  a vesicle usually needs `--leaflet-method radial` instead, since no cutoff
+  separates its leaflets in every frame.
 - Tail beads are looked up by residue name, from a table covering `DPPC`,
-  `DPPG`, `CHOL`, `DTAP2` and `DTAP`. Another lipid needs an entry added to the
+  `DPPG`, `CHOL` and `DTAP2`. Another lipid needs an entry added to the
   `seltail` dictionaries; without one the run stops with a `KeyError`.
 - π depends on the fit window. Report the window alongside the value, and use
   the same one when comparing systems.

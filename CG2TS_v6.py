@@ -456,24 +456,44 @@ def get_centroid_of_triangles(vertices, triangles):
     v2 = vertices[triangles[:, 2]]
     return (v0 + v1 + v2) / 3.0
 
-def _leaflet_by_tail_direction(gro, anchor_sel, seltail):
-    """Split a FLAT bilayer into leaflets by the local head->tail direction.
+def _leaflet_by_tail_direction(gro, anchor_sel, seltail, mode='z'):
+    """Split a bilayer into leaflets by the local head->tail direction.
 
     For every anchor bead (GL2 for a lipid, the PBd-PEO junction for a chain)
     the vector to the midpoint of its own two deepest hydrophobic beads is
     computed under the minimum image convention.  Tails point towards the
-    bilayer midplane, so a +z vector means the anchor sits in the LOWER
-    leaflet and a -z vector means the UPPER one.
+    bilayer midplane, so the sign of that vector against a reference direction
+    says which leaflet the anchor belongs to.
 
-    This is exact for a flat patch, needs no cutoff, and is unaffected by the
-    bilayer being wrapped across the periodic z boundary -- unlike the graph
-    based LeafletFinder, which for these systems merges the two leaflets at
-    some cutoffs and splits them unevenly at others.
+    mode='z'       flat patch: the reference direction is +z.  A +z tail
+                   vector puts the anchor in the LOWER leaflet, -z in the
+                   UPPER one.
+    mode='radial'  closed vesicle: the reference direction is the outward
+                   radial unit vector from the centroid of the anchor set.  A
+                   tail pointing outward puts the anchor on the INNER surface
+                   (reported as 'lower'), inward on the OUTER surface
+                   (reported as 'upper', and the outer leaflet is the larger
+                   of the two, which matches the convention of the graph
+                   method, where the largest group was taken as 'upper').
+
+    Both modes are exact and need no cutoff, unlike the graph based
+    LeafletFinder.  Measured on these seven vesicles, LeafletFinder at cutoff
+    10 separated the two leaflets in only 37-90 % of frames depending on the
+    system; in the remaining frames it returned all ~4080 anchors as one group
+    and a 2-atom remainder as the other, which either crashes the Poisson
+    reconstruction or silently yields a surface cut through the whole
+    membrane.  At cutoff 12 and above the two leaflets merge in almost every
+    frame, and at cutoff 8 each leaflet itself breaks into hundreds of
+    fragments.  There is no cutoff that works, so a vesicle run must use
+    mode='radial'.
     """
+    if mode not in ('z', 'radial'):
+        raise ValueError('unknown leaflet mode: %s' % mode)
     anchors = gro.select_atoms(anchor_sel)
     if len(anchors) == 0:
         raise ValueError('leaflet anchor selection matched no atoms: %s' % anchor_sel)
     box = gro.dimensions[:3]
+    centre = anchors.positions.mean(axis=0) if mode == 'radial' else None
     up_ix, lo_ix = [], []
     for a in anchors:
         res = a.residue
@@ -485,11 +505,21 @@ def _leaflet_by_tail_direction(gro, anchor_sel, seltail):
             continue
         d = t.mean(axis=0) - a.position
         d = d - box * np.rint(d / box)
-        (lo_ix if d[2] > 0 else up_ix).append(a.index)
+        if mode == 'z':
+            outward = d[2]
+        else:
+            r = a.position - centre
+            r = r - box * np.rint(r / box)
+            r_norm = np.sqrt(np.sum(r**2))
+            if r_norm < 1e-6:
+                continue
+            outward = np.dot(d, r / r_norm)
+        (lo_ix if outward > 0 else up_ix).append(a.index)
     universe_atoms = gro.atoms
     upper = universe_atoms[up_ix]
     lower = universe_atoms[lo_ix]
-    print('    [leaflet/z] upper %d anchors, lower %d anchors' % (len(upper), len(lower)))
+    print('    [leaflet/%s] upper %d anchors, lower %d anchors'
+          % (mode, len(upper), len(lower)))
     return upper, lower
 
 
@@ -510,14 +540,36 @@ def _one_anchor_per_residue(ag):
     return ag.universe.atoms[keep]
 
 
+MIN_LEAFLET_ANCHORS = 100
+
+
+def _check_leaflet_sizes(upper, lower):
+    """Refuse a degenerate leaflet instead of letting Open3D abort.
+
+    Open3D's Poisson reconstruction crashes the whole process -- not a Python
+    exception, a native abort -- when handed a point cloud of one or two
+    points.  A leaflet that small is never physical here, so raise a normal
+    exception that the worker can report and the frame can be skipped.
+    """
+    for tag, ag in (('upper', upper), ('lower', lower)):
+        if len(ag) < MIN_LEAFLET_ANCHORS:
+            raise ValueError(
+                'degenerate %s leaflet: %d anchors (< %d). The leaflet split '
+                'failed on this frame.' % (tag, len(ag), MIN_LEAFLET_ANCHORS))
+
+
 def get_selection_phaseseparated(gro, cutoff_l, cutoff2, method='graph', seltail=None):
-    if method == 'z':
+    if method in ('z', 'radial'):
         _extra = ['name GL2']
         if INCLUDE_POLYMER and JUNCTION_NAMES:
             _extra.append('(resname %s and name %s)'
                           % (POL_RESNAME, ' '.join(sorted(JUNCTION_NAMES))))
-        upper, lower = _leaflet_by_tail_direction(gro, ' or '.join(_extra), seltail)
-        return _one_anchor_per_residue(upper), _one_anchor_per_residue(lower)
+        upper, lower = _leaflet_by_tail_direction(gro, ' or '.join(_extra),
+                                                  seltail, mode=method)
+        upper = _one_anchor_per_residue(upper)
+        lower = _one_anchor_per_residue(lower)
+        _check_leaflet_sizes(upper, lower)
+        return upper, lower
 
     L = LeafletFinder(gro, 'name GL2 or name GL1', cutoff=cutoff_l, pbc=True)
     if len(L.groups()) < 2:
@@ -552,7 +604,8 @@ def get_selection_phaseseparated(gro, cutoff_l, cutoff2, method='graph', seltail
         lower = gro.select_atoms(f'{_anch} and resid {" ".join(map(str, lo_resids))}')
         upper = _one_anchor_per_residue(upper)
         lower = _one_anchor_per_residue(lower)
-        
+
+    _check_leaflet_sizes(upper, lower)
     return upper, lower
 
 def stitch_clusters(mesh):
@@ -990,9 +1043,12 @@ if __name__ == '__main__':
     parser.add_argument('--method',         type=str,   default='cvt full')
     # ---- polymer inclusion (new) ----
     parser.add_argument('--leaflet-method', type=str, default='graph',
-                        choices=['graph', 'z'],
-                        help='graph = original LeafletFinder; z = head->tail direction, '
-                             'exact for a flat bilayer')
+                        choices=['graph', 'z', 'radial'],
+                        help='graph = original LeafletFinder (needs --leaflet-cutoff and '
+                             'fails on a closed vesicle at every cutoff tried); '
+                             'z = head->tail direction, exact for a flat bilayer; '
+                             'radial = head->tail against the outward radial direction, '
+                             'exact for a closed vesicle')
     parser.add_argument('--pol-resname', type=str, default='POL',
                         help='residue name of the copolymer')
     parser.add_argument('--peo-names', type=str, default='',
