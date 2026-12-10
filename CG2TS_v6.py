@@ -21,6 +21,7 @@ import pickle
 import glob
 import concurrent.futures
 import multiprocessing
+import threading
 
 # Matplotlib for plotting
 import matplotlib.pyplot as plt
@@ -957,6 +958,10 @@ def main(args):
             if fname and len(areas) > 0:
                 write_file(areas, args.savedir + fname, replacement_line)
 
+    # _submit is called from several threads during isolation, so the counter
+    # and the append-mode writes have to be serialised.
+    io_lock = threading.Lock()
+
     def _submit(frames, workers):
         """Run these frames; return the frames that produced no result."""
         nonlocal n_done
@@ -969,19 +974,47 @@ def main(args):
                 for future in concurrent.futures.as_completed(fut):
                     frame_idx, data, err = future.result()
                     unfinished.discard(frame_idx)
-                    n_done += 1
                     if err:
-                        print(f"  [WARN] Frame {frame_idx} failed:\n{err}")
+                        with io_lock:
+                            n_done += 1
+                            print(f"  [WARN] Frame {frame_idx} failed:\n{err}")
                         continue
-                    _write(data)
-                    elapsed = time.time() - total_start
-                    remaining = elapsed / max(n_done, 1) * (len(frame_list) - n_done)
-                    print(f"  Frame {frame_idx} done  [{n_done}/{len(frame_list)}]  "
-                          f"ETA: {remaining:.0f}s", flush=True)
+                    with io_lock:
+                        n_done += 1
+                        _write(data)
+                        elapsed = time.time() - total_start
+                        remaining = (elapsed / max(n_done, 1)
+                                     * (len(frame_list) - n_done))
+                        print(f"  Frame {frame_idx} done  "
+                              f"[{n_done}/{len(frame_list)}]  "
+                              f"ETA: {remaining:.0f}s", flush=True)
         except concurrent.futures.process.BrokenProcessPool:
             print(f"  [WARN] a worker died; {len(unfinished)} frame(s) of this "
                   f"batch were not finished", flush=True)
         return sorted(unfinished)
+
+    def _isolate(frames, parallel):
+        """Re-run each frame in a process pool of its own, several at a time.
+
+        A native crash takes down only the pool it happens in, so one bad
+        frame no longer holds up the rest of the batch. Isolating serially
+        costs one frame time per frame -- 12 frames at ~210 s is 42 minutes
+        every time a worker dies -- while this costs one frame time for the
+        whole batch. The pools are driven from parent threads; the work
+        itself still happens in separate processes.
+        """
+        bad = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as tex:
+            fut = {tex.submit(_submit, [fi], 1): fi for fi in frames}
+            for future in concurrent.futures.as_completed(fut):
+                fi = fut[future]
+                if future.result():
+                    # it broke a pool of its own, so this frame is a bad one
+                    bad.append(fi)
+                    with io_lock:
+                        print(f"  [SKIP] frame {fi} crashes the analysis and "
+                              f"is skipped", flush=True)
+        return sorted(bad)
 
     for start in range(0, len(frame_list), n_workers):
         batch = frame_list[start:start + n_workers]
@@ -989,12 +1022,7 @@ def main(args):
         if not leftover:
             continue
         print(f"  [INFO] isolating {len(leftover)} frame(s): {leftover}", flush=True)
-        for fi in leftover:
-            if _submit([fi], 1):
-                # it broke a pool of one, so this frame is the bad one
-                bad_frames.append(fi)
-                print(f"  [SKIP] frame {fi} crashes the analysis and is skipped",
-                      flush=True)
+        bad_frames.extend(_isolate(leftover, n_workers))
 
     if bad_frames:
         print(f"\n[WARN] {len(bad_frames)} frame(s) skipped after crashing: "
